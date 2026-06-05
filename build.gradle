@@ -1,0 +1,65 @@
+import org.jetbrains.kotlin.gradle.dsl.JvmTarget
+
+plugins {
+    id 'org.jetbrains.kotlin.jvm' version '1.9.24'
+}
+
+group = 'dash.start'
+version = '1.0-SNAPSHOT'
+
+String substitute(String value) {
+    logger.warn("[substitute] replace '${value}' with your actual value")
+    value
+}
+
+def sdk = substitute("/Users/natsuki/Library/Android/sdk/platforms/android-36/android.unsealed.jar")
+repositories { mavenCentral() }
+
+dependencies { compileOnly files(sdk) }
+
+tasks.withType(JavaCompile).configureEach { options.release = 8 }
+
+kotlin {
+    jvmToolchain(24)
+    compilerOptions {
+        jvmTarget = JvmTarget.JVM_1_8
+    }
+}
+
+tasks.register('fatJar', Jar) {
+    dependsOn classes
+    archiveClassifier = 'all'
+    duplicatesStrategy = DuplicatesStrategy.EXCLUDE
+    manifest.attributes('Main-Class': '_')
+
+    from sourceSets.main.output
+    from { configurations.runtimeClasspath.collect { it.directory ? it : zipTree(it) } }
+}
+
+tasks.register('dex', Exec) {
+    def dex = layout.buildDirectory.dir('dex')
+    def fat = tasks.named('fatJar', Jar).flatMap { it.archiveFile }
+
+    dependsOn fatJar
+    inputs.file(fat)
+    outputs.file(dex.map { it.file('classes.dex') })
+
+    doFirst {
+        delete dex
+        mkdir dex
+        commandLine "d8", '--lib', file(sdk), '--min-api', '23', '--output', dex.get().asFile, fat.get().asFile
+    }
+}
+
+tasks.register('x') {
+    def dex = layout.buildDirectory.file('dex/classes.dex')
+    dependsOn tasks.named('dex')
+    inputs.file(dex)
+
+    doLast {
+        def destination = '/data/local/tmp/_.dex'
+        exec { commandLine 'adb', 'push', dex.get().asFile, destination }
+        exec { commandLine 'adb', 'shell', "chmod 0444 $destination" }
+        exec { commandLine 'adb', 'shell', "CLASSPATH=$destination app_process / _" }
+    }
+}
