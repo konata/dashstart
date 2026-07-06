@@ -1,4 +1,7 @@
 import org.jetbrains.kotlin.gradle.dsl.JvmTarget
+import org.gradle.api.tasks.Internal
+import org.gradle.api.tasks.TaskAction
+import org.gradle.api.tasks.options.Option
 
 plugins {
     id 'org.jetbrains.kotlin.jvm' version '1.9.24'
@@ -15,7 +18,11 @@ String substitute(String value) {
 def sdk = substitute("/Users/natsuki/Library/Android/sdk/platforms/android-36/android.unsealed.jar")
 repositories { mavenCentral() }
 
-dependencies { compileOnly files(sdk) }
+dependencies {
+    compileOnly files(sdk)
+    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.8.1")
+    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
+}
 
 tasks.withType(JavaCompile).configureEach { options.release = 8 }
 
@@ -51,15 +58,54 @@ tasks.register('dex', Exec) {
     }
 }
 
-tasks.register('x') {
+tasks.register('deploy') {
     def dex = layout.buildDirectory.file('dex/classes.dex')
     dependsOn tasks.named('dex')
     inputs.file(dex)
 
     doLast {
-        def destination = '/data/local/tmp/_.dex'
+        def destination = '/data/local/tmp/install.dex'
         exec { commandLine 'adb', 'push', dex.get().asFile, destination }
         exec { commandLine 'adb', 'shell', "chmod 0444 $destination" }
-        exec { commandLine 'adb', 'shell', "CLASSPATH=$destination app_process / _" }
+        logger.lifecycle("Run with: adb shell CLASSPATH=$destination app_process / _ /data/local/tmp/to-be-install.apk")
     }
+}
+
+abstract class ShellInstall extends DefaultTask {
+    @Internal
+    String apk
+
+    @Option(option = 'apk', description = 'Host APK path to install')
+    void setApk(String apk) {
+        this.apk = apk
+    }
+
+    @TaskAction
+    void run() {
+        if (!apk) throw new GradleException('Usage: ./gradlew install --apk=/path/to/app.apk')
+
+        def source = project.file(apk)
+        if (!source.isFile()) throw new GradleException("Missing APK: $source")
+
+        def installer = '/data/local/tmp/install.dex'
+        def staged = '/data/local/tmp/to-be-install.apk'
+        def ready = project.exec {
+            commandLine 'adb', 'shell', "test -r $installer"
+            ignoreExitValue true
+        }.exitValue == 0
+
+        if (!ready) {
+            logger.lifecycle("Missing $installer on device; building and pushing it first")
+            project.exec { commandLine "${project.rootDir}/gradlew", 'deploy' }
+        }
+
+        project.exec { commandLine 'adb', 'push', source, staged }
+        project.exec { commandLine 'adb', 'shell', "chmod 0444 $staged" }
+        project.exec { commandLine 'adb', 'shell', "CLASSPATH=$installer app_process / _ $staged" }
+    }
+}
+
+tasks.register('install', ShellInstall) {
+    group = 'android'
+    description = 'Push an APK and install it through the shell-side app_process installer.'
 }
